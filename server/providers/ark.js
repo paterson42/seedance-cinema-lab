@@ -19,7 +19,16 @@ export class ProviderError extends Error {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function ark(pathname, { method = 'POST', body, timeoutMs = 60000, attempts = 3 } = {}) {
+// Connection errors that mean the request never reached the upstream, so nothing was accepted there.
+const NOT_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+export const neverSent = (e) => [e?.cause, ...(e?.cause?.errors || [])].some((c) => NOT_SENT.has(c?.code));
+
+// resend: may the request be sent again when nobody knows whether the upstream took it (timeout,
+// connection lost after sending, a gateway's 502/504)? Yes for reads. Generation requests (image,
+// video task) may already be accepted and billed, so those are only repeated after a clear refusal
+// (429 / 500 / 503) or when the upstream was never reached; otherwise the job fails and the visitor
+// starts it again (failures do not count against them).
+async function ark(pathname, { method = 'POST', body, timeoutMs = 60000, attempts = 3, resend = method === 'GET' } = {}) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     try {
@@ -35,12 +44,15 @@ async function ark(pathname, { method = 'POST', body, timeoutMs = 60000, attempt
       if (res.ok) return json;
       const code = json?.error?.code || `HTTP_${res.status}`;
       const msg = json?.error?.message || json?.raw || res.statusText;
-      const retryable = res.status === 429 || res.status >= 500;
+      const retryable = resend ? res.status === 429 || res.status >= 500 : [429, 500, 503].includes(res.status);
       lastErr = new ProviderError(`${code}: ${msg}`, { code, status: res.status, retryable, userMessage: friendly(code, res.status) });
       if (!retryable) throw lastErr;
     } catch (e) {
       if (e instanceof ProviderError && !e.retryable) throw e;
-      lastErr = e instanceof ProviderError ? e : new ProviderError(e.message, { retryable: true, userMessage: '네트워크가 불안정해요. 잠시 후 다시 시도해 주세요.' });
+      lastErr = e instanceof ProviderError ? e : new ProviderError(e.cause?.code ? `${e.message} (${e.cause.code})` : e.message, {
+        retryable: resend || neverSent(e), userMessage: '네트워크가 불안정해요. 잠시 후 다시 시도해 주세요.',
+      });
+      if (!lastErr.retryable) throw lastErr;
     }
     await sleep(1500 * 2 ** i + Math.random() * 500);
   }

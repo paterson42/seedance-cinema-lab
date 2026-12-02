@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const DATA_DIR = path.join(ROOT, 'data');
+// DATA_DIR (real environment variable only, not .env) moves the database and media elsewhere,
+// e.g. a temp folder for `npm test`.
+export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
 export const MEDIA_DIR = path.join(DATA_DIR, 'media');
 export const PUBLIC_DIR = path.join(ROOT, 'public');
 export const CONTENT_FILE = path.join(ROOT, 'config', 'content.json');
@@ -46,6 +48,9 @@ const arkKey = env('ARK_API_KEY');
 
 export const config = {
   port,
+  // Address to listen on. Empty = every interface (local rehearsal from a phone on the same Wi-Fi).
+  // Behind Caddy on the same machine, 127.0.0.1 keeps the port unreachable from outside.
+  host: env('HOST'),
   // Path prefix when several demos share one domain, e.g. /cinema. Empty = the domain root.
   basePath: (() => { const b = env('BASE_PATH', '').trim().replace(/^\/*|\/*$/g, ''); return b ? `/${b}` : ''; })(),
   publicBaseUrl: env('PUBLIC_BASE_URL', `http://localhost:${port}`).replace(/\/$/, ''),
@@ -77,6 +82,8 @@ export const config = {
     posterConcurrency: num('POSTER_CONCURRENCY', 6),
     videoMaxInflight: num('VIDEO_MAX_INFLIGHT', 10),
     videoPollSec: num('VIDEO_POLL_SEC', 8),
+    // A submitted Seedance task that is still not finished after this long is given up (its slot is freed).
+    videoTaskTimeoutSec: num('VIDEO_TASK_TIMEOUT_SEC', 900),
     // Starting estimates for the countdowns; replaced by the median of real runs once a few finish.
     posterEtaSec: num('POSTER_ETA_SEC', 60),
     videoEtaSec: num('VIDEO_ETA_SEC', 90),
@@ -90,8 +97,13 @@ export const config = {
     phoneDailyStories: num('PHONE_DAILY_STORIES', 30),
     // Experiences per person (a session that made a poster). 0 = unlimited. Staff can grant +1 in /admin.
     phoneMaxFlows: num('PHONE_MAX_FLOWS', 2),
-    // Staff test numbers (comma separated): no list / experience / daily / per-session limits.
-    testPhones: env('TEST_PHONES', '00000000000').split(',').map((p) => p.replace(/\D/g, '')).filter(Boolean),
+    // Staff test numbers (comma separated): no list / experience / per-session limits, and their own
+    // looser daily cap. No default: a number written in this public repository is not a secret.
+    testPhones: env('TEST_PHONES').split(',').map((p) => p.replace(/\D/g, '')).filter(Boolean),
+    // Per test number per day, for each of story / poster / trailer.
+    testPhoneDaily: num('TEST_PHONE_DAILY', 50),
+    // Fuse for the whole site: trailers started per day (Seoul time) over all numbers. 0 = no cap.
+    siteDailyVideos: num('SITE_DAILY_VIDEOS', 1000),
   },
   kakao: {
     provider: env('KAKAO_PROVIDER', 'off'),

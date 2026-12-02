@@ -15,9 +15,13 @@ DOMAIN="${1:?usage: routes.sh <domain>}"
 APP_DIR="${APP_DIR:-/opt/seedance-cinema-lab}"
 FILM_PATH="$(grep -E '^BASE_PATH=' "$APP_DIR/.env" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
 [ -n "$FILM_PATH" ] && FILM_PATH="/${FILM_PATH#/}" && FILM_PATH="${FILM_PATH%/}"
+# The new file is written next to the live one and only replaces it once Caddy accepts it;
+# the previous one is kept as Caddyfile.bak.
+CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
+NEW="$CADDYFILE.new"
 
 if [ -n "$FILM_PATH" ]; then
-  cat > /etc/caddy/Caddyfile <<EOF
+  cat > "$NEW" <<EOF
 $DOMAIN {
 	encode gzip
 
@@ -45,13 +49,15 @@ $DOMAIN {
 }
 EOF
 else
-  cat > /etc/caddy/Caddyfile <<EOF
+  cat > "$NEW" <<EOF
 $DOMAIN {
 	encode gzip
 	reverse_proxy 127.0.0.1:3000
 }
 EOF
 fi
-caddy validate --config /etc/caddy/Caddyfile >/dev/null
+caddy validate --config "$NEW" --adapter caddyfile >/dev/null || { echo "caddy rejected the new routes: $CADDYFILE left as it was (see $NEW)" >&2; exit 1; }
+[ -f "$CADDYFILE" ] && cp -p "$CADDYFILE" "$CADDYFILE.bak"
+mv "$NEW" "$CADDYFILE"
 systemctl reload caddy || systemctl restart caddy
 echo "caddy routes: ${FILM_PATH:-film at /} $([ -n "$FILM_PATH" ] && echo "· landing at / · ads at /ad")"

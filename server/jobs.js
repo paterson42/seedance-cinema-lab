@@ -24,6 +24,8 @@ function saveMedia(buffer, ext) {
 }
 
 const dropMedia = (name) => { if (name) fs.rmSync(path.join(MEDIA_DIR, name), { force: true }); };
+// The session id is the visitor's cookie: logs only get its first characters.
+const tag = (id) => String(id).slice(0, 6);
 
 // ───────────── Poster (Seedream) ─────────────
 // Two files per poster: the plain Seedream picture (poster_file, also the trailer's first frame)
@@ -93,7 +95,7 @@ async function runPoster(s) {
     logEvent(s.id, 'poster_done', { ms: Date.now() - started, titled: !!titled });
     postPosterToScreen(s.id);
   } catch (e) {
-    console.warn(`[poster] ${s.id} failed:`, e.message);
+    console.warn(`[poster] ${tag(s.id)} failed:`, e.message);
     updateSession(s.id, { poster_status: 'failed', poster_error: e.userMessage || '포스터를 만들지 못했어요. 다시 시도해 주세요.' });
     logEvent(s.id, 'poster_failed', { error: String(e.message).slice(0, 300) });
   } finally {
@@ -124,12 +126,25 @@ async function submit(s) {
     updateSession(s.id, { video_status: 'running', video_task_id: taskId, video_submitted_at: Date.now() });
     logEvent(s.id, 'video_submitted', { taskId });
   } catch (e) {
-    console.warn(`[video] submit ${s.id} failed:`, e.message);
+    console.warn(`[video] submit ${tag(s.id)} failed:`, e.message);
     updateSession(s.id, { video_status: 'failed', video_error: e.userMessage || '영상 생성 요청에 실패했어요. 다시 시도해 주세요.' });
     logEvent(s.id, 'video_failed', { stage: 'submit', error: String(e.message).slice(0, 300) });
   } finally {
     submitting--;
   }
+}
+
+// A task is given up, and its slot freed, when the upstream keeps answering that it cannot be
+// looked up (4xx: unknown id, wrong key) or when it has been in flight longer than
+// VIDEO_TASK_TIMEOUT_SEC. Without this a lost task would hold one of the VIDEO_MAX_INFLIGHT slots
+// for ever and its visitor would stay BUSY.
+const POLL_REFUSALS = 3;
+const pollRefused = new Map(); // session id -> 4xx answers in a row
+function giveUpVideo(s, stage, error) {
+  console.warn(`[video] task ${tag(s.id)} given up (${stage}):`, error);
+  pollRefused.delete(s.id);
+  updateSession(s.id, { video_status: 'failed', video_error: '영상을 완성하지 못했어요. 다시 시도해 주세요.' });
+  logEvent(s.id, 'video_failed', { stage, error: String(error).slice(0, 300) });
 }
 
 async function pollVideos() {
@@ -138,8 +153,10 @@ async function pollVideos() {
   try {
     const rows = query("SELECT * FROM sessions WHERE video_status = 'running' AND video_task_id IS NOT NULL");
     for (const s of rows) {
+      const overdue = Date.now() - (s.video_submitted_at || s.video_requested_at || 0) > config.queue.videoTaskTimeoutSec * 1000;
       try {
         const r = await getVideoTask(s.video_task_id);
+        pollRefused.delete(s.id);
         if (r.status === 'succeeded') {
           const file = r.buffer ? saveMedia(r.buffer, 'mp4') : null;
           dropMedia(s.video_file);
@@ -151,13 +168,19 @@ async function pollVideos() {
           const k = await sendTrailerReady(done);
           updateSession(s.id, { kakao_status: k });
         } else if (r.status === 'failed') {
-          console.warn(`[video] task ${s.id} failed:`, r.error);
+          console.warn(`[video] task ${tag(s.id)} failed:`, r.error);
           updateSession(s.id, { video_status: 'failed', video_error: r.userMessage || '영상 생성에 실패했어요. 다시 시도해 주세요.' });
           logEvent(s.id, 'video_failed', { stage: 'task', error: String(r.error).slice(0, 300) });
+        } else if (overdue) {
+          giveUpVideo(s, 'timeout', `still ${r.status} after ${config.queue.videoTaskTimeoutSec}s`);
         }
       } catch (e) {
-        // Transient polling error: keep the task, try again next round.
-        console.warn(`[video] poll ${s.id}:`, e.message);
+        // Usually a transient polling error: keep the task, try again next round.
+        console.warn(`[video] poll ${tag(s.id)}:`, e.message);
+        const refused = e.status >= 400 && e.status < 500 && e.status !== 429 ? (pollRefused.get(s.id) || 0) + 1 : 0;
+        pollRefused.set(s.id, refused);
+        const stillRunning = getSession(s.id)?.video_status === 'running'; // not when the error came after it was saved as done
+        if (stillRunning && (refused >= POLL_REFUSALS || overdue)) giveUpVideo(s, refused >= POLL_REFUSALS ? 'lost' : 'timeout', e.message);
       }
     }
   } finally {
@@ -207,9 +230,14 @@ function cleanup() {
 }
 
 export function startJobs() {
-  // Work that was in memory when the process stopped goes back to the queue.
+  // Work that was in memory when the process stopped. A poster goes back to the queue (it is made
+  // once more). A trailer that was being submitted does not: Seedance may already have accepted the
+  // task, and sending it again could start, and bill, a second one. It fails and the visitor asks again.
   db.prepare("UPDATE sessions SET poster_status = 'queued' WHERE poster_status = 'running'").run();
-  db.prepare("UPDATE sessions SET video_status = 'queued' WHERE video_status = 'submitting'").run();
+  for (const s of query("SELECT id FROM sessions WHERE video_status = 'submitting'")) {
+    updateSession(s.id, { video_status: 'failed', video_error: '서버가 다시 시작되어 영상 요청이 취소됐어요. 다시 시도해 주세요.' });
+    logEvent(s.id, 'video_failed', { stage: 'restart', error: 'process stopped while the task was being submitted' });
+  }
   setInterval(tick, 1000);
   setInterval(pollVideos, config.queue.videoPollSec * 1000);
   setInterval(cleanup, 6 * 3600 * 1000);
