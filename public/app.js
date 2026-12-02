@@ -357,8 +357,9 @@ VIEWS.landing = () => {
       const fresh = () => api('/api/session', { method: 'POST', body: { entry: S.booth ? 'booth' : 'qr' } });
       const sendPhone = () => api('/api/session/phone', { method: 'POST', body: { phone: d, consentPrivacy: true } });
       if (!S.session || S.session.story) await fresh();
-      // A page left open while its session expired or was cleared: open a new session and send the number again.
-      await sendPhone().catch(async (err) => { if (err.code !== 'NO_SESSION') throw err; await fresh(); return sendPhone(); });
+      // A page left open while its session expired or was cleared, or a session that already started
+      // with another number: open a new session and send the number again.
+      await sendPhone().catch(async (err) => { if (!['NO_SESSION', 'PHONE_LOCKED'].includes(err.code)) throw err; await fresh(); return sendPhone(); });
       go('genre');
     } catch (err) {
       btn.disabled = false;

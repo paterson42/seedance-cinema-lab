@@ -56,7 +56,7 @@
 <body>
   <div id="login" hidden>
     <h1>운영자 토큰</h1>
-    <p class="muted">서버 콘솔에 출력된 admin 토큰(또는 .env 의 ADMIN_TOKEN)을 입력하세요.</p>
+    <p class="muted">.env 의 ADMIN_TOKEN 값을 입력하세요. (.env 에 없으면 서버의 data/.admin-token 파일)</p>
     <input id="tok" type="password" autocomplete="off">
     <button id="go">접속</button>
   </div>
@@ -144,6 +144,8 @@ async function load() {
     ['리드(번호)', d.leads], ['고유 번호', d.uniquePhones],
     ['포스터 대기/생성', `${d.queue.posterQueued} / ${d.queue.posterRunning}`], ['영상 대기/생성', `${d.queue.videoQueued} / ${d.queue.videoRunning}`],
     ['평균 포스터(초)', d.avgPosterSec ?? '-'], ['평균 영상(초)', d.avgVideoSec ?? '-'],
+    // SITE_DAILY_VIDEOS: once today's count reaches the cap, new trailers are refused until midnight (Seoul)
+    [d.videosToday.max > 0 && d.videosToday.used >= d.videosToday.max ? '오늘 영상 한도 도달 — 신규 요청 중단' : '오늘 영상 / 전체 한도', `${d.videosToday.used} / ${d.videosToday.max || '∞'}`],
   ];
   $('#stats').innerHTML = stats.map(([k, v]) => `<div class="card stat"><b>${esc(v)}</b><span>${k}</span></div>`).join('');
   const max = Math.max(1, ...d.funnel.map((f) => f.sessions));

@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { config, PUBLIC_DIR, MEDIA_DIR } from './config.js';
+import { config, PUBLIC_DIR, MEDIA_DIR, DATA_DIR } from './config.js';
 import { createSession, getSession, getSessionByToken, updateSession, query, queryOne, logEvent } from './db.js';
 import { publicContent, getContent, saveContent, containsBanned } from './content.js';
 import { normalizePhone, maskPhone, hashPhone, encrypt, token } from './privacy.js';
@@ -10,6 +10,7 @@ import { buildStory } from './story.js';
 import {
   dailyLeft, assertDaily, isTestSession, assertPhoneMayEnter, assertMayGenerate, flowInfo, allowlistEnabled, setAllowlistEnabled,
   allowlistCount, allowlistRecent, parseNumbers, saveAllowlist, clearAllowlist, phoneStatus, grantExtraFlow,
+  assertSiteBudget, siteVideosToday,
 } from './limits.js';
 import { enqueuePoster, enqueueVideo, queuePosition, queueStats, startJobs } from './jobs.js';
 import { kakaoEnabled } from './providers/kakao.js';
@@ -44,7 +45,11 @@ function readBody(req, limit = 64 * 1024) {
     });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new HttpError(400, '잘못된 요청이에요.')); }
+      let body;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+      // Handlers destructure the body: anything but a JSON object (null, a list, a bare value) is a bad request.
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return reject(new HttpError(400, '잘못된 요청이에요.'));
+      resolve(body);
     });
     req.on('error', reject);
   });
@@ -86,7 +91,10 @@ function rateLimit(key, max, windowMs) {
 }
 setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (!v.some((t) => now - t < 600000)) hits.delete(k); }, 600000).unref();
 
-const ip = (req) => (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+// The forwarded address is only believed from the reverse proxy on this machine (Caddy); a client
+// talking to the port directly could otherwise pick a new "address" for every request.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const ip = (req) => (LOOPBACK.has(req.socket.remoteAddress) && (req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress;
 
 // ───────────── view models ─────────────
 const media = (f) => (f ? withBase(`/media/${f}`) : null);
@@ -99,7 +107,6 @@ function sessionView(s) {
   const posterQ = queuePosition('poster', s);
   const videoQ = queuePosition('video', s);
   return {
-    id: s.id,
     phoneMasked: s.phone_masked,
     hasPhone: !!s.phone_hash,
     genre: s.genre,
@@ -117,7 +124,7 @@ function sessionView(s) {
       queuePos: posterQ,
       requestedAt: s.poster_requested_at,
       etaSec: etaSec('poster', posterQ),
-      remaining: isTestSession(s) ? 99 : Math.min(dailyLeft(s, 'poster'), Math.max(0, config.queue.posterMaxPerSession - (s.poster_count || 0))),
+      remaining: isTestSession(s) ? dailyLeft(s, 'poster') : Math.min(dailyLeft(s, 'poster'), Math.max(0, config.queue.posterMaxPerSession - (s.poster_count || 0))),
     },
     video: {
       status: s.video_status,
@@ -128,7 +135,7 @@ function sessionView(s) {
       etaSec: etaSec('video', videoQ),
       dailyLeft: dailyLeft(s, 'video'),
       dailyMax: config.limits.phoneDailyVideos,
-      remaining: isTestSession(s) ? 99 : Math.min(dailyLeft(s, 'video'), Math.max(0, config.queue.videoMaxPerSession - (s.video_count || 0))),
+      remaining: isTestSession(s) ? dailyLeft(s, 'video') : Math.min(dailyLeft(s, 'video'), Math.max(0, config.queue.videoMaxPerSession - (s.video_count || 0))),
     },
     flows: flowInfo(s),
     resultUrl: s.result_token ? withBase(`/r/${s.result_token}`) : null,
@@ -210,6 +217,12 @@ route('POST', '/api/session/phone', async (req, res) => {
   const p = normalizePhone(phone);
   if (!p) fail(400, '휴대폰 번호 형식을 확인해 주세요. (예: 010-1234-5678)', 'BAD_PHONE');
   if (!consentPrivacy) fail(400, '개인정보 수집·이용에 동의해야 결과를 받아볼 수 있어요.', 'NO_CONSENT');
+  // Once a story has been asked for, the session keeps its number: limits and the reward report go
+  // by the session's number, so changing it would hand the usage (and the credit) to someone else.
+  // Another number means a new session, which is what the site's "start over" does.
+  if (s.phone_hash !== hashPhone(p) && (s.story || queryOne("SELECT 1 AS x FROM events WHERE session_id = ? AND name = 'story_requested' LIMIT 1", s.id))) {
+    fail(409, '이미 체험을 시작했어요. 다른 번호로 하려면 처음부터 다시 시작해 주세요.', 'PHONE_LOCKED');
+  }
   assertPhoneMayEnter(p, fail); // pre-registered list + experiences per person
   const updated = updateSession(s.id, {
     phone_enc: encrypt(p), phone_hash: hashPhone(p), phone_masked: maskPhone(p),
@@ -254,13 +267,18 @@ route('POST', '/api/story', async (req, res) => {
   assertNotBusy(s);
   assertMayGenerate(s, fail);
   rateLimit(`story:${s.id}`, 30, 600000);
-  assertDaily(s, 'story', fail);
   const { keywords, director: rawDirector } = await readBody(req);
   const director = String(rawDirector || '').replace(/[<>"'`\\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 12);
   if (!director) fail(400, '감독 이름을 입력해 주세요.', 'NO_DIRECTOR');
   if (containsBanned(director)) fail(400, '다른 이름을 입력해 주세요.', 'BANNED');
   const seed = crypto.randomInt(1, 1000000);
-  const built = await buildStory({ genreId: s.genre, keywordIdx: keywords, director, seed });
+  // The daily cap is checked and counted in one go right before the LLM call, with no await in
+  // between: requests sent in parallel (from several sessions of one number) each see the others.
+  assertDaily(s, 'story', fail);
+  logEvent(s.id, 'story_requested');
+  const built = await buildStory({ genreId: s.genre, keywordIdx: keywords, director, seed }).catch((e) => ({ thrown: e }));
+  if (built.error || built.thrown) logEvent(s.id, 'story_failed'); // nothing was written: not counted
+  if (built.thrown) throw built.thrown;
   if (built.error) fail(400, built.error);
   assertNotBusy(getSession(s.id)); // a generation may have started during the LLM call
   const updated = updateSession(s.id, {
@@ -295,6 +313,7 @@ route('POST', '/api/video', async (req, res) => {
   assertMayGenerate(s, fail);
   assertDaily(s, 'video', fail);
   if ((s.video_count || 0) >= config.queue.videoMaxPerSession && !isTestSession(s)) fail(429, '이 체험에서 만들 수 있는 영상 수를 모두 사용했어요.', 'LIMIT');
+  assertSiteBudget(fail); // whole-site fuse (SITE_DAILY_VIDEOS)
   enqueueVideo(s.id);
   logEvent(s.id, 'video_requested');
   json(res, 200, { session: sessionView(getSession(s.id)) });
@@ -327,7 +346,7 @@ route('POST', '/api/lookup', async (req, res) => {
   if (!rows.length) fail(404, '일치하는 결과가 없어요. 번호와 감독 이름을 다시 확인해 주세요.', 'NOT_FOUND');
   json(res, 200, {
     results: rows.map((s) => ({
-      url: `/r/${s.result_token}`, title: s.story?.title, genre: s.story?.genre?.ko,
+      url: withBase(`/r/${s.result_token}`), title: s.story?.title, genre: s.story?.genre?.ko,
       poster: media(s.poster_final_file || s.poster_file), videoStatus: s.video_status, createdAt: s.created_at,
     })),
   });
@@ -401,8 +420,10 @@ route('POST', '/api/event', async (req, res) => {
 });
 
 // ───────────── Admin ─────────────
+// The token travels in a header only (the /admin page sends it that way): a token in the address of
+// an API call would end up in proxy logs and browser history.
 function requireAdmin(req) {
-  const t = req.headers['x-admin-token'] || new URL(req.url, 'http://x').searchParams.get('token');
+  const t = req.headers['x-admin-token'];
   const a = Buffer.from(String(t || '')), b = Buffer.from(config.adminToken);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) fail(401, 'admin token required');
 }
@@ -419,12 +440,13 @@ route('GET', '/api/admin/stats', async (req, res) => {
   const recent = query('SELECT * FROM sessions WHERE phone_masked IS NOT NULL ORDER BY created_at DESC LIMIT 50').map((s) => ({
     created: s.created_at, phone: s.phone_masked, director: s.director, genre: s.genre, title: s.story?.title,
     poster: s.poster_status, video: s.video_status, kakao: s.kakao_status, marketing: !!s.consent_marketing,
-    result: s.result_token ? `/r/${s.result_token}` : null,
+    result: s.result_token ? withBase(`/r/${s.result_token}`) : null,
   }));
   const outbox = query('SELECT id, phone_masked, template, status, error, ts, payload FROM kakao_outbox ORDER BY id DESC LIMIT 30');
   json(res, 200, {
     mode: config.mock ? 'mock' : 'live', models: { llm: config.ark.llmModel, image: config.ark.imageModel, video: config.ark.videoModel },
     kakaoProvider: config.kakao.provider, queue: queueStats(), funnel,
+    videosToday: { used: siteVideosToday(), max: config.limits.siteDailyVideos },
     avgPosterSec: avg('poster_done'), avgVideoSec: avg('video_done'), failures, recent, outbox,
     leads: queryOne('SELECT COUNT(*) AS n FROM sessions WHERE phone_hash IS NOT NULL').n,
     uniquePhones: queryOne('SELECT COUNT(DISTINCT phone_hash) AS n FROM sessions WHERE phone_hash IS NOT NULL').n,
@@ -556,11 +578,15 @@ function serveIndex(res, meta) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  const at = insideBase(decodeURIComponent(url.pathname), url.search);
-  if (at.redirect) { res.writeHead(302, { Location: at.redirect }); return res.end(); }
-  const p = at.path;
   try {
+    // Parsing the address is inside the try as well: a malformed one ("/%FF", "//") throws, and an
+    // error outside it would be an unhandled rejection, which stops the whole process.
+    let url, pathname;
+    try { url = new URL(req.url, 'http://localhost'); pathname = decodeURIComponent(url.pathname); } catch { fail(400, 'bad request'); }
+    const at = insideBase(pathname);
+    // The path was decoded above; a header value has to be encoded again (Korean letters, CR/LF).
+    if (at.redirect) { res.writeHead(302, { Location: encodeURI(at.redirect) + url.search }); return res.end(); }
+    const p = at.path;
     if (p.startsWith('/api/')) {
       for (const r of routes) {
         if (r.method !== req.method) continue;
@@ -604,10 +630,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Last resort: a promise rejected outside every handler is logged instead of stopping the service.
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
+
 startJobs();
-server.listen(config.port, () => {
+server.listen(config.port, config.host || undefined, () => {
   console.log(`\n🎬 Seedance @ Seoul AI Film Festival  →  http://localhost:${config.port}${BASE}/`);
   console.log(`   mode: ${config.mock ? 'MOCK (데모 — ARK_API_KEY 미설정)' : 'LIVE'}  ·  kakao: ${config.kakao.provider}`);
-  console.log(`   admin: http://localhost:${config.port}${BASE}/admin?token=${config.adminToken}`);
+  // The token itself is never printed: this output ends up in the service log (journald).
+  console.log(`   admin: http://localhost:${config.port}${BASE}/admin  ·  token: ${process.env.ADMIN_TOKEN ? '.env 의 ADMIN_TOKEN' : `${path.join(DATA_DIR, '.admin-token')} 파일`}`);
   console.log(`   screens: http://localhost:${config.port}${BASE}/screen/poster  ·  /screen/trailer\n`);
 });

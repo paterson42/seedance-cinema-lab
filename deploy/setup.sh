@@ -78,13 +78,12 @@ APP_DIR="$APP_DIR" bash "$APP_DIR/deploy/routes.sh" "$DOMAIN"
 
 sleep 2
 systemctl is-active --quiet cinema && echo "cinema: running" || { journalctl -u cinema -n 30 --no-pager; exit 1; }
-TOKEN=$(grep '^ADMIN_TOKEN=' "$APP_DIR/.env" | cut -d= -f2)
 MODE=$(grep -q '^ARK_API_KEY=.\+' "$APP_DIR/.env" && echo LIVE || echo "MOCK (demo)")
 cat <<EOF
 
 ✅ done — mode: $MODE
    site     https://$DOMAIN
-   admin    https://$DOMAIN/admin?token=$TOKEN
+   admin    https://$DOMAIN/admin      (token: grep '^ADMIN_TOKEN=' $APP_DIR/.env)
    screens  https://$DOMAIN/screen/poster  ·  https://$DOMAIN/screen/trailer
    logs     journalctl -u cinema -f
    config   nano $APP_DIR/.env   then   systemctl restart cinema

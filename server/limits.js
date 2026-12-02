@@ -7,7 +7,7 @@ import { db, queryOne, query } from './db.js';
 import { normalizePhone, maskPhone, hashPhone, isTestPhone } from './privacy.js';
 
 const TEST_HASHES = new Set(config.limits.testPhones.map(hashPhone));
-/** Sessions on a staff test number skip every limit (list, experiences, daily, per session). */
+/** Sessions on a staff test number skip the list, the experiences per person and the per-session limits; they keep a daily cap of their own. */
 export const isTestSession = (s) => !!s?.phone_hash && TEST_HASHES.has(s.phone_hash);
 const UNLIMITED = 99;
 
@@ -16,8 +16,11 @@ const KST_MS = 9 * 3600000;
 const kstDayStart = (t = Date.now()) => Math.floor((t + KST_MS) / DAY_MS) * DAY_MS - KST_MS;
 
 const KINDS = {
+  // Counted when the request is accepted, before the LLM call: parallel requests cannot all slip
+  // under the cap. A request that never reached the LLM is taken off again (story_failed).
   story: {
-    used: 'story_built',
+    used: 'story_requested',
+    failed: 'story_failed',
     max: () => config.limits.phoneDailyStories,
     message: '오늘 이 번호로 쓸 수 있는 시나리오 수를 모두 사용했어요. 내일 다시 참여해 주세요.',
   },
@@ -46,14 +49,25 @@ function countToday(phoneHash, name) {
 export function dailyLeft(s, kind) {
   const k = KINDS[kind];
   if (!s?.phone_hash) return k.max();
-  if (isTestSession(s)) return UNLIMITED;
+  const max = isTestSession(s) ? config.limits.testPhoneDaily : k.max();
   const used = countToday(s.phone_hash, k.used) - (k.failed ? countToday(s.phone_hash, k.failed) : 0);
-  return Math.max(0, k.max() - Math.max(0, used));
+  return Math.max(0, max - Math.max(0, used));
 }
 
 /** Throws 429 DAILY_LIMIT when the phone number has used up today's allowance. */
 export function assertDaily(s, kind, fail) {
   if (dailyLeft(s, kind) <= 0) fail(429, KINDS[kind].message, 'DAILY_LIMIT');
+}
+
+// Fuse for the whole site: trailers started today (Seoul time) by every number together, test
+// numbers included. Failed ones do not count. SITE_DAILY_VIDEOS=0 switches it off.
+export function siteVideosToday() {
+  const n = (name) => queryOne('SELECT COUNT(*) AS n FROM events WHERE name = ? AND ts >= ?', name, kstDayStart()).n;
+  return Math.max(0, n(KINDS.video.used) - n(KINDS.video.failed));
+}
+export function assertSiteBudget(fail) {
+  const max = config.limits.siteDailyVideos;
+  if (max > 0 && siteVideosToday() >= max) fail(429, '오늘 준비된 트레일러 수량이 모두 소진됐어요. 부스 스태프에게 알려 주세요.', 'SITE_LIMIT');
 }
 
 // ───────────── Pre-registered numbers (allowlist) ─────────────
